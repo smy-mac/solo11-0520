@@ -1,6 +1,7 @@
 import copy
 import json
 import sqlite3
+from fractions import Fraction
 
 from . import handover, placement
 from .service import Event, RULES
@@ -12,14 +13,29 @@ ACTIONS = {
     'cage': 'section join lower'.split(),
     'concrete': ('set-pipe receive pour remove interruption treat close '
                  'define-joint joint wall-close').split(),
+    'reclaim': 'sample load'.split(),
 }
 NUMERIC = set('minute sequence depth layer_size length datum_depth layer start end left right '
-              'inner_left inner_right amount mass overlap goal limit top'.split())
+              'inner_left inner_right amount mass overlap goal limit top low high'.split())
 
 
 def dump(value):
-    return json.dumps(value, default=encode, ensure_ascii=False, sort_keys=True, allow_nan=False,
+    return json.dumps(canonical(value), ensure_ascii=False, sort_keys=True, allow_nan=False,
                       separators=(',',':'))
+
+
+def canonical(value):
+    # json 会把 Fraction 隐式转成 float，default 钩子拦不住，落库前必须显式编码。
+    if isinstance(value, Fraction):
+        return encode(value)
+    if isinstance(value, float):
+        # 输入侧 reject_floats 已拒收浮点；内部计算若产生 float 是缺陷，直接暴露。
+        raise Rejected('INVALID_NUMBER')
+    if isinstance(value, dict):
+        return {key: canonical(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [canonical(item) for item in value]
+    return value
 
 
 def reject_floats(value):

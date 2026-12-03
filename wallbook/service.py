@@ -1,8 +1,48 @@
-from . import assembly, handover, immersion, liquid, pipe, placement, profile
+from . import assembly, evidence, handover, immersion, liquid, pipe, placement, profile
 from .values import Rejected, identity, integer, integral, number, require
 
 
 RULES = {'training-v1': {'minimum_gap': 55, 'embedment': [850,1900], 'first_clearance': 240}}
+
+# 日常装车办理原则：能把选中的桶整桶混合成可接收泥浆时优先混合；
+# 混合不成立时才考虑单桶提取。混合不可逆，账上保留混合物而不再保留原桶。
+DAILY_PRINCIPLE = 'mix-first'
+
+
+def blank_blend():
+    return []
+
+
+def blend_add(blend, source, amount):
+    for row in blend:
+        if row[0] == source:
+            row[1] = number(row[1]) + amount
+            return blend
+    blend.append([source, amount])
+    blend.sort()
+    return blend
+
+
+def blend_scale(blend, factor):
+    return [[source, share * factor] for source, share in blend]
+
+
+def blend_combine(items):
+    """items 为 [(配比行/配比字典, 升数)]，返回按体积加权后的配比行。"""
+    total = sum((amount for _, amount in items), number(0))
+    require(total > 0, 'EMPTY_BLEND')
+    result = {}
+    for composition, amount in items:
+        rows = composition.items() if isinstance(composition, dict) else composition
+        for source, share in rows:
+            result[source] = result.get(source, number(0)) + number(share) * amount / total
+    return composition_rows(result)
+
+
+def composition_rows(blend):
+    if isinstance(blend, dict):
+        return [[source, blend[source]] for source in sorted(blend)]
+    return sorted(blend)
 
 
 class Event:
@@ -53,15 +93,161 @@ class Event:
         steel = immersion.steel_at(rows,pos)
         if rows:
             immersion.fits(trench, rows, pos)
+        prior_liquid = number(trench['liquid'])
         spill = liquid.settle(trench,steel)
         if spill:
             self.create('overflow',self.version,dict(trench=trench.get('name', self.target), amount=spill))
+            if trench.get('buckets'):
+                # 接收桶只记实际挤出的升数；补液、剖面或占位变化若未挤出则不进桶。
+                # 溢流先于结算发生，桶内沿用排出前槽内液体的来源比例。
+                composition = composition_rows(
+                    blend_scale(trench['blend'], number(1) / prior_liquid))
+                self.create('bucket',self.version,dict(
+                    name=self.version, kind='raw', trench=trench.get('name', self.target),
+                    overflow=self.version, amount=spill, remaining=spill,
+                    composition=composition, merged_from=[], samples=[]))
+        if trench.get('buckets') and prior_liquid and number(trench['liquid']) != prior_liquid:
+            # 均匀混合：溢流与实排都按排出前的混合比例扣减，槽内余液保留来源比例。
+            trench['blend'] = blend_scale(trench['blend'], number(trench['liquid']) / prior_liquid)
         trench.update(debris=profile.debris_volume(trench), hook_load=mass-integral(
             steel,number(trench['surface']),number(trench['interface'])))
         return spill
 
     def rule(self, name):
         return RULES[name] if name in RULES else self.get('rule-revision', name)['limits']
+
+    def register_source(self, source, low, high):
+        item = self.get('source', source, True)
+        if item is None:
+            self.create('source', source, dict(low=low, high=high))
+            return
+        # 同一来源在案内始终代表同一份未知浓度：新区间须与旧区间相容并收紧到交集。
+        new_low, new_high = max(low, number(item['low'])), min(high, number(item['high']))
+        require(new_low <= new_high, 'SOURCE_RANGE_CONFLICT', source=source)
+        self.put('source', source, dict(item, low=new_low, high=new_high))
+
+    def source_ranges(self):
+        return {name: (number(item['low']), number(item['high']))
+                for name, item in self.find('source', lambda item: True)}
+
+    def accepted_reports(self):
+        return [item for _, item in self.find('lab-report', lambda item: True)]
+
+    def evidence_context(self):
+        sources = self.source_ranges()
+        reports = self.accepted_reports()
+        variables = sorted(sources)
+        return sources, reports, variables, evidence.concentration_system(variables, sources, reports)
+
+    def stored_composition(self, rows):
+        return [[name, number(share)] for name, share in rows]
+
+    def reclaim(self, action):
+        d = self.data
+        if action == 'sample':
+            return self.lab_sample(d)
+        if action == 'load':
+            return self.truck_load(d)
+        require(False, 'UNKNOWN_ACTION')
+
+    def lab_sample(self, d):
+        low, high = number(d['low'],0), number(d['high'],0)
+        require(low <= high, 'CONCENTRATION_RANGE')
+        parts = d['parts']
+        require(isinstance(parts, list) and parts, 'SAMPLE_PARTS')
+        blended, references = [], []
+        for part in parts:
+            bucket_name = identity(part['bucket'])
+            sampled = number(part['amount'], 1)
+            bucket = self.get('bucket', bucket_name)
+            # 报告检验的是当初所取的液体：桶后来被混合或提走不影响报告受理。
+            require(bucket['kind'] == 'raw', 'MIXED_BUCKET_SAMPLE', bucket=bucket_name)
+            require(sampled > 0, 'SAMPLE_AMOUNT')
+            composition = self.stored_composition(bucket['composition'])
+            blended.append(({name: share for name, share in composition}, sampled))
+            references.append(dict(bucket=bucket_name, amount=sampled,
+                                   overflow=bucket['overflow'], trench=bucket['trench']))
+        composition = composition_rows(blend_combine(blended))
+        sources, reports, variables, _ = self.evidence_context()
+        # 配比只能引用本案已登记的具名来源。
+        for name, _ in composition:
+            require(name in sources, 'UNKNOWN_SOURCE', source=name)
+        candidate = dict(low=low, high=high, composition=composition)
+        require(evidence.feasible(
+            evidence.concentration_system(variables, sources, reports + [candidate]), variables),
+            'EVIDENCE_CONFLICT')
+        item = dict(name=self.version, low=low, high=high, parts=references,
+                    composition=composition)
+        self.create('lab-report', self.version, item)
+        for reference in references:
+            bucket = self.get('bucket', reference['bucket'])
+            bucket['samples'].append(self.version)
+            self.put('bucket', reference['bucket'], bucket)
+        return dict(item, status='ACCEPTED')
+
+    def truck_load(self, d):
+        amount = number(d['amount'], 1)
+        limit = number(d['limit'], 0)
+        candidates = [identity(name) for name in d['buckets']]
+        require(candidates, 'LOAD_BUCKETS')
+        buckets = []
+        for name in candidates:
+            bucket = self.get('bucket', name)
+            require(number(bucket['remaining']) > 0, 'BUCKET_EMPTY', bucket=name)
+            buckets.append((name, bucket))
+        require(sum((number(bucket['remaining']) for _, bucket in buckets), number(0)) >= amount,
+                'LOAD_AMOUNT')
+        sources, reports, variables, _ = self.evidence_context()
+
+        plan = None
+        if len(buckets) > 1:
+            # 日常办理原则 mix-first：选中的桶整桶倒入空桶匀混，再从中提取。
+            combined = blend_combine([({name: share for name, share in
+                                        self.stored_composition(bucket['composition'])},
+                                       number(bucket['remaining']))
+                                      for _, bucket in buckets])
+            combined_rows = composition_rows(combined)
+            bound = evidence.admissible_upper(combined_rows, sources, reports, variables)
+            if bound <= limit:
+                plan = ('mixed', combined_rows, bound)
+        if plan is None:
+            for name, bucket in buckets:
+                composition = self.stored_composition(bucket['composition'])
+                bound = evidence.admissible_upper(composition, sources, reports, variables)
+                if number(bucket['remaining']) >= amount and bound <= limit:
+                    plan = ('single', composition, bound, name)
+                    break
+        require(plan is not None, 'NO_ADMISSIBLE_LOAD')
+
+        evidence_snapshot = dict(
+            sources={name: self.get('source', name)['_version'] for name in sources},
+            reports=[report['name'] for report in reports])
+        if plan[0] == 'mixed':
+            _, combined_rows, bound = plan
+            mixed_name = self.version
+            total = sum((number(bucket['remaining']) for _, bucket in buckets), number(0))
+            self.create('bucket', mixed_name, dict(
+                name=mixed_name, kind='mixed', trench=None, overflow=None,
+                amount=total, remaining=total - amount, composition=combined_rows,
+                merged_from=candidates, samples=[]))
+            for name, _ in buckets:
+                bucket = self.get('bucket', name)
+                bucket['remaining'] = 0
+                bucket['merged_into'] = mixed_name
+                self.put('bucket', name, bucket)
+            mode, composition = 'mixed', combined_rows
+        else:
+            _, composition, bound, bucket_name = plan
+            bucket = self.get('bucket', bucket_name)
+            bucket['remaining'] = number(bucket['remaining']) - amount
+            self.put('bucket', bucket_name, bucket)
+            mode, mixed_name = 'single', None
+        shipment = dict(name=self.version, amount=amount, limit=limit, mode=mode,
+                        buckets=candidates, mixed_bucket=mixed_name,
+                        composition=composition, concentration_upper=bound,
+                        principle=DAILY_PRINCIPLE, evidence=evidence_snapshot)
+        self.create('shipment', self.version, shipment)
+        return dict(shipment, status='ACCEPTED')
 
     def trench(self, action):
         d, name = self.data,self.target
@@ -77,6 +263,9 @@ class Event:
             self.rule(rule)
             t.update(rule=rule, name=name, wall=identity(d.get('wall','wall')), datum=identity(d.get('datum','training-zero')),
                      datum_depth=integer(d.get('datum_depth',0),-1000000000))
+            if d.get('buckets') is True:
+                # 显式启用接收桶记账；不开通的槽道仍只记无来源证据的溢流总量。
+                t.update(buckets=True, blend=blank_blend())
             self.create('trench',name,t)
             return t
         t = self.get('trench',name)
@@ -109,17 +298,34 @@ class Event:
         elif action in ('liquid','initial-liquid'):
             require(not t['pending'] and not t['closed'], 'TRENCH_FROZEN')
             amount = number(d['amount'],0)
+            tracked = bool(t.get('buckets'))
+            source = low = high = None
+            # 实排按排出前混合比例扣减，不带来新来源；只有入液才登记具名来源。
+            if tracked and amount and (action == 'initial-liquid' or d['direction'] == 'add'):
+                source = identity(d['source'])
+                low, high = number(d['low'],0), number(d['high'],0)
+                require(low <= high, 'CONCENTRATION_RANGE')
+                self.register_source(source, low, high)
             if action == 'initial-liquid':
                 require(not any(t[key] for key in ('initial_liquid','added','drained','overflow','liquid'))
                         and 'opening_liquid' not in t, 'INITIAL_LIQUID_EXISTS')
                 t.update(initial_liquid=amount,liquid=amount,opening_liquid=self.version)
+                if tracked:
+                    t['blend'] = blend_add(t['blend'], source, amount)
             elif d['direction'] == 'add':
                 t['added'] = number(t['added'])+amount
                 t['liquid'] = number(t['liquid'])+amount
+                if tracked:
+                    t['blend'] = blend_add(t['blend'], source, amount)
             else:
                 require(d['direction']=='drain' and amount <= number(t['liquid']), 'DRAIN_AMOUNT')
+                before = number(t['liquid'])
                 t['drained'] = number(t['drained'])+amount
-                t['liquid'] = number(t['liquid'])-amount
+                t['liquid'] = before-amount
+                if tracked and before:
+                    # 实排按排出前混合比例扣减，余液保留来源比例；排干则清空来源份额。
+                    t['blend'] = (blank_blend() if t['liquid'] == 0
+                                  else blend_scale(t['blend'], t['liquid'] / before))
             self.settle(t)
         elif action == 'finish':
             require(not t['pending'] and not t['poured'] and t['depth']==t['design']
