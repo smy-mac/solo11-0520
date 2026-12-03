@@ -80,6 +80,14 @@ class Shift:
         piece = self.get('pipe',name)['pieces'][-1][0]
         return self.submit('concrete.remove',name,expected,piece=piece,order=name+'-pour',**extra)
 
+    def open_sheet(self,name,target,tickets,expected='ACCEPTED',**extra):
+        return self.submit('concrete.open-sheet',name,expected,target_interface=target,
+                           tickets=tickets,**extra)
+
+    def ticket_pour(self,name,ticket,batch,amount,expected='ACCEPTED'):
+        return self.submit('concrete.pour',name,expected,amount=amount,batch=batch,ticket=ticket,
+                           order=name+'-pour')
+
     def complete(self,name,height=6000):
         while len(self.get('pipe',name)['pieces'])>1:
             p=self.get('pipe',name)

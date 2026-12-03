@@ -11,10 +11,10 @@ ACTIONS = {
     'trench': 'rule open excavate widen collapse clear remeasure liquid initial-liquid finish'.split(),
     'cage': 'section join lower'.split(),
     'concrete': ('set-pipe receive pour remove interruption treat close '
-                 'define-joint joint wall-close').split(),
+                 'define-joint joint wall-close open-sheet cancel-sheet').split(),
 }
 NUMERIC = set('minute sequence depth layer_size length datum_depth layer start end left right '
-              'inner_left inner_right amount mass overlap goal limit top'.split())
+              'inner_left inner_right amount mass overlap goal limit top target_interface'.split())
 
 
 def dump(value):
@@ -46,6 +46,8 @@ def normalize(data, action):
         result['profile'] = [[encode(number(v)) for v in row] for row in result['profile']]
     if 'pieces' in result and action=='concrete.set-pipe':
         result['pieces'] = [dict(row,length=encode(number(row['length']))) for row in result['pieces']]
+    if action=='concrete.open-sheet':
+        result['tickets'] = [dict(row,amount=encode(number(row['amount']))) for row in result['tickets']]
     return result
 
 

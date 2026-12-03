@@ -5,6 +5,113 @@ from .values import Rejected, identity, integer, integral, number, require
 RULES = {'training-v1': {'minimum_gap': 55, 'embedment': [850,1900], 'first_clearance': 240}}
 
 
+def _sheet_limits(event, trench):
+    return event.rule(trench['rule'])['embedment']
+
+
+def _sim_pour(event, trench, pipe_state, batch_balances, ticket, limits):
+    """Apply one whole ticket on a simulated trench state without touching the ledger."""
+    interface = number(trench['interface'])
+    pipe.embedding(pipe_state, interface, limits)
+    batch = identity(ticket['batch'])
+    amount = number(ticket['amount'])
+    require(batch in batch_balances, 'SHEET_TICKET_BATCH')
+    require(amount <= batch_balances[batch], 'SHEET_BATCH_INSUFFICIENT')
+    _, rows, pos = event.cage_data(trench)
+    net = liquid.net_profile(trench, immersion.steel_at(rows, pos))
+    next_interface = liquid.invert(net, trench['depth'], number(trench['poured']) + amount)
+    pipe.embedding(pipe_state, next_interface, limits)
+    batch_balances[batch] -= amount
+    return dict(pipe_state=pipe_state, interface=next_interface,
+                poured=number(trench['poured']) + amount)
+
+
+def _sim_remove(pipe_state, interface, limits):
+    require(len(pipe_state['pieces']) > 1, 'PIPE_NOT_TOP')
+    pipe.embedding(pipe_state, interface, limits)
+    key = pipe_state['pieces'][-1][0]
+    next_pipe = dict(pipe_state, pieces=list(pipe_state['pieces']))
+    next_pipe['pieces'].pop()
+    require(0 <= pipe.shoe(next_pipe), 'SHOE_OUTSIDE')
+    pipe.embedding(next_pipe, interface, limits)
+    return next_pipe, key
+
+
+def _sheet_route(event, trench, current_pipe, tickets, target, release):
+    """Search a complete sequence of whole-ticket pours and top-only removals."""
+    limits = _sheet_limits(event, trench)
+    batches = {identity(t['batch']) for t in tickets}
+    balance0 = {key: number(event.get('batch', key)['remainder']) for key in batches}
+    start_interface = number(trench['interface'])
+    require(start_interface > target, 'SHEET_TARGET_REACHED')
+
+    def search(state, pipe_state, balances, used, route):
+        interface = number(state['interface'])
+        if interface == target:
+            return [list(route)]
+        if interface < target:
+            return []
+        solutions = []
+        for index, ticket in enumerate(tickets):
+            if index in used:
+                continue
+            try:
+                outcome = _sim_pour(event, state, pipe_state, dict(balances), ticket, limits)
+            except Rejected:
+                continue
+            if outcome['interface'] < target:
+                continue
+            next_state = dict(state, interface=outcome['interface'], poured=outcome['poured'])
+            next_balances = dict(balances)
+            next_balances[identity(ticket['batch'])] -= number(ticket['amount'])
+            solutions += search(next_state, pipe_state, next_balances, used | {index},
+                                route + [dict(kind='pour', ticket=index)])
+        try:
+            next_pipe, key = _sim_remove(pipe_state, interface, limits)
+        except Rejected:
+            return solutions
+        solutions += search(state, next_pipe, balances, used,
+                            route + [dict(kind='remove', piece=key)])
+        return solutions
+
+    start_state = dict(trench, interface=start_interface, poured=number(trench['poured']))
+    solutions = search(start_state, dict(current_pipe, pieces=list(current_pipe['pieces'])),
+                       balance0, set(), [])
+    if release is not None:
+        solutions = [route for route in solutions
+                     if any(step['kind'] == 'remove' and step['piece'] == release for step in route)]
+    require(solutions, 'SHEET_NO_ROUTE')
+
+    def rank(route):
+        removals = sum(1 for step in route if step['kind'] == 'remove')
+        signature = tuple(
+            (0, step['ticket']) if step['kind'] == 'pour' else (1, step['piece']) for step in route)
+        return removals, signature
+
+    return sorted(solutions, key=rank)[0]
+
+
+def _replay_sheet(event, trench, sheet):
+    """Replay the unfulfilled tail of a signed sheet against the live ledger."""
+    ticket_rows = {identity(t['ticket']): t for t in sheet['tickets']}
+    balances = {identity(t['batch']): number(event.get('batch', identity(t['batch']))['remainder'])
+                for t in sheet['tickets']}
+    state = dict(trench, interface=number(trench['interface']), poured=number(trench['poured']))
+    live_pipe = event.get('pipe', trench['name'])
+    limits = _sheet_limits(event, trench)
+    for step in sheet['steps']:
+        if step['status'] != 'pending':
+            continue
+        if step['kind'] == 'pour':
+            ticket = ticket_rows[identity(step['ticket'])]
+            outcome = _sim_pour(event, state, live_pipe, balances, ticket, limits)
+            state.update(interface=outcome['interface'], poured=outcome['poured'])
+            live_pipe = outcome['pipe_state']
+        else:
+            live_pipe, _ = _sim_remove(live_pipe, number(state['interface']), limits)
+    require(number(state['interface']) == number(sheet['target']), 'SHEET_NOT_COMPLETABLE')
+
+
 class Event:
     def __init__(self, entities, action, data):
         self.entities = entities
@@ -192,6 +299,123 @@ class Event:
         self.put('trench',trench_name,t)
         return dict(start=start,position=stop,start_load=load,end_load=t['hook_load'],spill=spill)
 
+    def active_sheet(self, name):
+        for key, item in self.find('pour-sheet', lambda v: v['trench'] == name
+                                   and v['status'] == 'open'):
+            return key, item
+        return None, None
+
+    def pour_sheet(self, action):
+        d, name = self.data, self.target
+        trench = self.get('trench', name)
+        if action == 'cancel-sheet':
+            sheet_name = identity(d['sheet'])
+            sheet = self.get('pour-sheet', sheet_name)
+            require(sheet['trench'] == name and sheet['status'] == 'open', 'SHEET_REFERENCE')
+            pending = [step for step in sheet['steps'] if step['status'] == 'pending']
+            require(pending, 'SHEET_NOTHING_PENDING')
+            sheet['status'] = 'cancelled'
+            sheet['cancelled_at'] = self.version
+            self.put('pour-sheet', sheet_name, sheet)
+            return dict(status='ACCEPTED', sheet=sheet_name,
+                        cancelled=[index for index, step in enumerate(sheet['steps'])
+                                   if step['status'] == 'pending'])
+        require(action == 'open-sheet', 'UNKNOWN_ACTION')
+        require(bool(trench['poured']) and not trench['pending'] and not trench['closed']
+                and not trench.get('active_break'), 'SHEET_ELIGIBILITY')
+        _, active = self.active_sheet(name)
+        require(active is None, 'SHEET_ALREADY_OPEN')
+        target = integer(d['target_interface'], 1)
+        release = identity(d['release']) if d.get('release') else None
+        rows = d['tickets']
+        require(isinstance(rows, list) and rows, 'SHEET_TICKETS')
+        names = [identity(row['ticket']) for row in rows]
+        require(len(names) == len(set(names)), 'SHEET_TICKET_DUPLICATE')
+        tickets = []
+        totals = {}
+        for row in rows:
+            ticket = identity(row['ticket'])
+            batch = identity(row['batch'])
+            amount = number(row['amount'], 0)
+            require(amount > 0, 'EMPTY_BATCH')
+            self.get('batch', batch)
+            totals[batch] = totals.get(batch, 0) + amount
+            tickets.append(dict(ticket=ticket, batch=batch, amount=amount))
+        for batch, total in totals.items():
+            require(total <= number(self.get('batch', batch)['remainder']), 'SHEET_BATCH_INSUFFICIENT')
+        current_pipe = self.get('pipe', name)
+        if release is not None:
+            require(any(key == release for key, _ in current_pipe['pieces']), 'SHEET_RELEASE_UNKNOWN')
+        route = _sheet_route(self, trench, current_pipe, tickets, target, release)
+        limits = _sheet_limits(self, trench)
+        steps = []
+        pipe_state = dict(current_pipe, pieces=list(current_pipe['pieces']))
+        state = dict(trench, interface=number(trench['interface']), poured=number(trench['poured']))
+        balances = {b: number(self.get('batch', b)['remainder']) for b in totals}
+        for move in route:
+            if move['kind'] == 'pour':
+                ticket = tickets[move['ticket']]
+                outcome = _sim_pour(self, state, pipe_state, balances, ticket, limits)
+                state.update(interface=outcome['interface'], poured=outcome['poured'])
+                steps.append(dict(kind='pour', ticket=ticket['ticket'], batch=ticket['batch'],
+                                  amount=ticket['amount'], status='pending',
+                                  forecast=dict(interface=outcome['interface'],
+                                                height=trench['depth'] - outcome['interface'],
+                                                pieces=[list(p) for p in pipe_state['pieces']],
+                                                shoe=pipe.shoe(pipe_state))))
+            else:
+                pipe_state, key = _sim_remove(pipe_state, number(state['interface']), limits)
+                steps.append(dict(kind='remove', piece=key, status='pending',
+                                  forecast=dict(interface=number(state['interface']),
+                                                height=trench['depth'] - number(state['interface']),
+                                                pieces=[list(p) for p in pipe_state['pieces']],
+                                                shoe=pipe.shoe(pipe_state))))
+        sheet = dict(name=self.version, trench=name, target=target,
+                     release=release, tickets=tickets, steps=steps, status='open',
+                     opened_at=self.version)
+        self.create('pour-sheet', self.version, sheet)
+        trench['active_sheet'] = self.version
+        self.put('trench', name, trench)
+        return dict(status='ACCEPTED', sheet=self.version, target=target,
+                    steps=[dict(step=index,
+                                **{k: v for k, v in step.items() if k != 'forecast'},
+                                forecast=step['forecast'])
+                           for index, step in enumerate(steps)])
+
+    def enforce_sheet(self, action, trench):
+        name = trench['name']
+        sheet_name, sheet = self.active_sheet(name)
+        if sheet is None:
+            return None
+        step_no = next((index for index, step in enumerate(sheet['steps'])
+                        if step['status'] == 'pending'), None)
+        require(step_no is not None, 'SHEET_COMPLETE')
+        step = sheet['steps'][step_no]
+        d = self.data
+        if action == 'pour':
+            require(step['kind'] == 'pour', 'SHEET_STEP_MISMATCH', step=step_no, expected=step['kind'])
+            require('ticket' in d and identity(d['ticket']) == step['ticket']
+                    and identity(d['batch']) == step['batch']
+                    and number(d['amount']) == number(step['amount']), 'SHEET_TICKET_MISMATCH',
+                    step=step_no)
+        else:
+            require(step['kind'] == 'remove', 'SHEET_STEP_MISMATCH', step=step_no, expected=step['kind'])
+            require(identity(d['piece']) == step['piece'], 'SHEET_STEP_MISMATCH', step=step_no)
+        _replay_sheet(self, trench, sheet)
+        return sheet_name, sheet, step_no
+
+    def mark_sheet(self, sheet_name, sheet, step_no, receipt):
+        step = sheet['steps'][step_no]
+        step['status'] = 'done'
+        step['done_at'] = receipt
+        if all(item['status'] != 'pending' for item in sheet['steps']):
+            sheet['status'] = 'done'
+            sheet['closed_at'] = receipt
+            trench = self.get('trench', sheet['trench'])
+            trench.pop('active_sheet', None)
+            self.put('trench', sheet['trench'], trench)
+        self.put('pour-sheet', sheet_name, sheet)
+
     def concrete(self, action):
         d,name = self.data,self.target
         if action == 'receive':
@@ -201,6 +425,8 @@ class Event:
             return dict(remainder=qty)
         if action in ('define-joint','joint','wall-close'):
             return self.handover(action)
+        if action in ('open-sheet','cancel-sheet'):
+            return self.pour_sheet(action)
         t = self.get('trench',name)
         require(not t['pending'] and not t['closed'],'TRENCH_FROZEN')
         if action == 'set-pipe':
@@ -249,6 +475,7 @@ class Event:
                     'POUR_TIMEOUT', last_pour=t['last_pour'])
         require(not resuming or (action=='pour' and placement.window_active(current,self.minute)), 'TREATMENT_REQUIRED')
         interface = number(t['interface'])
+        sheet_guard = self.enforce_sheet(action, t) if action in ('pour','remove') else None
         if action == 'remove':
             require(t['poured'] and interface > 0,'REMOVAL_PHASE')
             require(d['piece']==p['pieces'][-1][0] and len(p['pieces'])>1,'PIPE_NOT_TOP')
@@ -262,6 +489,8 @@ class Event:
             self.put('pipe-piece',key,dict(owner=None,length=length))
             self.put('pipe',name,p)
             self.put('trench',name,t)
+            if sheet_guard:
+                self.mark_sheet(*sheet_guard, self.version)
             return dict(embedment=embedment,shoe=pipe.shoe(p),pieces=p['pieces'])
         batch_name = identity(d['batch'])
         batch = self.get('batch',batch_name)
@@ -301,6 +530,8 @@ class Event:
                 if key == break_id:
                     t['active_break'] = None
         self.put('trench',name,t)
+        if sheet_guard:
+            self.mark_sheet(*sheet_guard, self.version)
         return dict(interface=t['interface'],height=t['depth']-number(t['interface']),embedment=embedment,
                     remainder=batch['remainder'],spill=spill)
 

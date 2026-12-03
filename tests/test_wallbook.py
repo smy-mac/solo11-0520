@@ -256,3 +256,152 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(s.get('trench','A')['debris'],0)
         s.submit('trench.finish','A')
         self.assertEqual(self.book.audit(s.case)['status'],'ACCEPTED')
+
+
+class PourSheetTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name)/'sheet.sqlite'
+        self.book = store.Book(self.path)
+        self.addCleanup(lambda: self.book.db.close())
+        self.book.init()
+
+    def four_tickets(self, case):
+        s = Shift(self.book, case)
+        s.ready('A')
+        s.ready('B')
+        s.submit('concrete.receive','mix',amount=6000)
+        s.submit('concrete.receive','mix934',amount='934.5')
+        s.pour('A','934.5',batch='mix')
+        tickets = [dict(ticket='t890',batch='mix',amount='890'),
+                   dict(ticket='t267',batch='mix',amount='267'),
+                   dict(ticket='t623',batch='mix',amount='623'),
+                   dict(ticket='t934',batch='mix934',amount='934.5')]
+        return s, tickets
+
+    def test_planning_picks_viable_route_and_rejects_trapped_suffix(self):
+        s, tickets = self.four_tickets('plan-sheet')
+        opened = s.open_sheet('A', 3200, tickets)
+        self.assertEqual([(step['kind'], step.get('ticket', step.get('piece'))) for step in opened['steps']],
+                         [('pour','t623'),('remove','A-p7'),('pour','t934')])
+        for index, step in enumerate(opened['steps']):
+            self.assertEqual(step['forecast']['interface'], [4250, 4250, 3200][index])
+            self.assertEqual(step['forecast']['height'], [1750, 1750, 2800][index])
+        # Opening commits neither concrete nor pipe changes.
+        self.assertEqual(s.get('batch','mix934')['remainder'], '1869/2')
+        self.assertEqual(s.get('pipe-piece','A-p7')['owner'], 'A')
+        # The 890 L first pour passes its own embedment check but leaves no completable suffix.
+        s.submit('concrete.cancel-sheet','A',sheet=opened['sheet'])
+        self.assertEqual(s.open_sheet('A', 3200, [r for r in tickets if r['ticket'] != 't623'],
+                                      'REJECTED')['reason'], 'SHEET_NO_ROUTE')
+
+    def test_sheet_governs_pour_and_remove_and_survives_reopen(self):
+        s, tickets = self.four_tickets('guard-sheet')
+        opened = s.open_sheet('A', 3200, tickets)
+        sheet_id = opened['sheet']
+        # No step skipping, no ticket swap, no split ticket.
+        self.assertEqual(s.ticket_pour('A','t890','mix','890','REJECTED')['reason'],
+                         'SHEET_TICKET_MISMATCH')
+        self.assertEqual(s.remove('A','REJECTED')['reason'], 'SHEET_STEP_MISMATCH')
+        self.assertEqual(s.ticket_pour('A','t623','mix','600','REJECTED')['reason'],
+                         'SHEET_TICKET_MISMATCH')
+        first = s.ticket_pour('A','t623','mix','623')
+        self.assertEqual((first['height'], first['interface']), (1750, 4250))
+        removal = s.remove('A')
+        self.assertEqual(removal['shoe'], 5100)
+        self.assertIsNone(s.get('pipe-piece','A-p7')['owner'])
+        self.assertEqual([step['status'] for step in s.get('pour-sheet',sheet_id)['steps']],
+                         ['done','done','pending'])
+        # Neighbouring trench drains the 934.5 L batch with its own first pour.
+        neighbour = s.pour('B','934.5',batch='mix934')
+        self.assertEqual(neighbour['height'], 1050)
+        self.assertEqual(s.get('batch','mix934')['remainder'], 0)
+        # The signed final step is refused even though interface and pipe still match the forecast.
+        stale = s.ticket_pour('A','t934','mix934','934.5','REJECTED')
+        self.assertIn(stale['reason'], ('SHEET_NOT_COMPLETABLE','SHEET_BATCH_INSUFFICIENT'))
+        self.assertEqual(6000 - s.get('trench','A')['interface'], 1750)
+        self.assertEqual(s.get('batch','mix934')['remainder'], 0)
+        # Reopen the ledger: facts, released piece and partial sheet all persist.
+        self.book.reopen()
+        self.assertEqual(6000 - s.get('trench','A')['interface'], 1750)
+        self.assertIsNone(s.get('pipe-piece','A-p7')['owner'])
+        self.assertEqual(s.get('batch','mix934')['remainder'], 0)
+        self.assertEqual([step['status'] for step in s.get('pour-sheet',sheet_id)['steps']],
+                         ['done','done','pending'])
+        # Cancel the unfulfilled tail and reopen from the live state against a new batch.
+        self.assertEqual(s.submit('concrete.cancel-sheet','A',sheet=sheet_id)['cancelled'], [2])
+        self.assertEqual(s.get('pour-sheet',sheet_id)['status'], 'cancelled')
+        s.submit('concrete.receive','mix934b',amount='934.5')
+        follow = s.open_sheet('A', 3200, [dict(ticket='t934b',batch='mix934b',amount='934.5')])
+        finished = s.ticket_pour('A','t934b','mix934b','934.5')
+        self.assertEqual((finished['height'], finished['interface']), (2800, 3200))
+        self.assertEqual(s.get('pour-sheet',follow['sheet'])['status'], 'done')
+        self.assertNotIn('active_sheet', s.get('trench','A'))
+        # Replaying the original 623 L receipt returns the stored result without new deduction.
+        balance = s.get('batch','mix')['remainder']
+        n = int(first['physical_id'].split(':')[1])
+        replay = self.book.submit('concrete.pour', dict(case='guard-sheet', target='A',
+                                  request_id=first['request_id'], physical_id=first['physical_id'],
+                                  minute=n, sequence=n, amount='623', batch='mix',
+                                  ticket='t623', order='A-pour'))
+        self.assertEqual(replay, first)
+        self.assertEqual(s.get('batch','mix')['remainder'], balance)
+        self.assertEqual(s.get('pour-sheet',follow['sheet'])['status'], 'done')
+        self.assertEqual(self.book.audit('guard-sheet')['status'], 'ACCEPTED')
+
+    def test_default_route_keeps_top_piece_and_release_hands_it_over(self):
+        for case, release, expect_remove in (('keep-top', None, False), ('release-top', 'A-p7', True)):
+            with self.subTest(case=case):
+                book = store.Book(Path(tempfile.mkdtemp()) / f'{case}.sqlite')
+                self.addCleanup(book.db.close)
+                book.init()
+                s = Shift(book, case)
+                s.ready('A')
+                s.ready('C')
+                s.submit('concrete.receive','mix',amount=6000)
+                s.pour('A','934.5')
+                tickets = [dict(ticket='u623',batch='mix',amount='623'),
+                           dict(ticket='u267',batch='mix',amount='267')]
+                if expect_remove:
+                    opened = s.open_sheet('A', 3950, tickets, release='A-p7')
+                else:
+                    opened = s.open_sheet('A', 3950, tickets)
+                self.assertEqual([step['kind'] for step in opened['steps']],
+                                 ['pour','remove','pour'] if expect_remove else ['pour','pour'])
+                s.ticket_pour('A','u623','mix','623')
+                if expect_remove:
+                    s.remove('A')
+                    self.assertIsNone(s.get('pipe-piece','A-p7')['owner'])
+                s.ticket_pour('A','u267','mix','267')
+                self.assertEqual(6000 - s.get('trench','A')['interface'], 2050)
+                columns = [dict(id='C-p0',length=900)] + [dict(id=f'C-p{i}',length=700) for i in range(1,7)] \
+                          + [dict(id='A-p7',length=700)]
+                claim = s.submit('concrete.set-pipe','C',
+                                 'ACCEPTED' if expect_remove else 'REJECTED', top=0, pieces=columns)
+                if expect_remove:
+                    self.assertEqual(s.get('pipe-piece','A-p7')['owner'], 'C')
+                    self.assertNotIn('A-p7', [pid for pid, _ in s.get('pipe','A')['pieces']])
+                    self.assertEqual(book.audit(case)['status'], 'ACCEPTED')
+                else:
+                    self.assertEqual(claim['reason'], 'PIPE_ID_REUSED')
+                    self.assertEqual(s.get('pipe-piece','A-p7')['owner'], 'A')
+
+    def test_trench_without_sheet_keeps_single_ticket_flow(self):
+        s = Shift(self.book, 'plain')
+        s.ready('A')
+        s.submit('concrete.receive','mix',amount=6000)
+        s.pour('A','934.5')
+        self.assertNotIn('pour-sheet', self.book.show('plain'))
+        self.assertNotIn('active_sheet', s.get('trench','A'))
+        s.pour('A','623')
+        self.assertEqual(6000 - s.get('trench','A')['interface'], 1750)
+        s.remove('A')
+        self.assertEqual(s.get('pipe','A')['pieces'][-1], ['A-p6', 700])
+        self.assertEqual(self.book.audit('plain')['status'], 'ACCEPTED')
+        # Sheets require an existing first pour and a clean, unclosed trench.
+        fresh = Shift(self.book, 'fresh')
+        fresh.ready('B')
+        fresh.submit('concrete.receive','mix',amount=6000)
+        verdict = fresh.open_sheet('B', 3200, [dict(ticket='x',batch='mix',amount='623')], 'REJECTED')
+        self.assertEqual(verdict['reason'], 'SHEET_ELIGIBILITY')

@@ -60,10 +60,20 @@ done
 | `concrete interruption` | 槽道 | `{}` |
 | `concrete treat` | 槽道 | `{"interruption":"stop-1","order":"A-pour","start":4850,"end":4950,"conflict_free":true,"review_passed":true}` |
 | `concrete close` | 槽道 | `{}` |
+| `concrete open-sheet` | 槽道 | `{"target_interface":3200,"tickets":[{"ticket":"t623","batch":"mix","amount":"623"}]}`。可选 `release` 给具名顶节，要求排法中实际拆掉它。 |
+| `concrete cancel-sheet` | 槽道 | `{"sheet":"ev-104"}`。只撤销未办尾部，已入账票与拆节保留。 |
 | `concrete define-joint` | 接头名 | `{"left":"A","right":"N","start":0,"end":600,"datum":"training-zero"}` |
 | `concrete joint` | 接头名 | `{}` |
 | `concrete wall-close` | 墙段名 | `{}` |
 | `plan` | 拟执行目标 | `{"action":"cage.lower","input":{"trench":"A","order":"A-lower","goal":6000,"end":3000,"limit":1600}}`。同样支持 `concrete.pour` 与 `concrete.remove`。 |
+
+### 灌注交班单
+
+`concrete open-sheet` 只对已有首灌、未封道且没有活动中断的槽道开立。每张卸料票引用一个已登记批并给出固定升数，同一批可挂多张票；开单本身不扣料、不拆管，也不占用别道可用批量。规划器在票的排列与「只拆当时顶端一节」的组合中搜索，逐笔套用 `liquid` 的扣钢净剖面与 `pipe` 的埋深限值（灌前、灌后与拆前、拆后均复核），整张单必须恰好交到 `target_interface`，找不到走法时以 `SHEET_NO_ROUTE` 拒开。单内逐步给出拟用票以及每步之后的界面、高度、鞋深与在位管件预报。
+
+默认优先少拆管；同票数下再按票面、件名的字典序取定排法。给出 `release` 时只保留会实际拆掉该具名件的排法，未办理的拆节不会释放 `pipe-piece`，他槽 `concrete set-pipe` 仍按原 `PIPE_ID_REUSED` 规则被拒。
+
+活动单生效后，本槽 `concrete pour` 必须带 `ticket` 并与当前步的票、批、整笔升数完全一致，`concrete remove` 必须拆当前步指定的顶节；跳步、换票、拆笔均拒收。每次写入先按当前账重放未办尾部，确认剩余作业仍能沿已签次序交到目标（批料被别道用尽时以 `SHEET_BATCH_INSUFFICIENT` 或 `SHEET_NOT_COMPLETABLE` 拒收），再通过该动作原有的全部业务检查。没有活动单的槽道仍走原有单笔流程。`concrete cancel-sheet` 撤销未办后续步后即可从当前实绩另开后续单；原回执重送仍由存储层返回原结果，不重复扣料。
 
 下列是独立演示中的实际结果字段摘录。其他字段保留身份、目标及依赖版本，`audit` 还提供相应原始对象。
 
@@ -85,6 +95,8 @@ done
 | `cage lower` | `{"end_load":"7668/5","position":3000,"spill":64,"status":"ACCEPTED"}` |
 | `concrete set-pipe` | `{"shoe":5800,"status":"ACCEPTED"}` |
 | `concrete receive` | `{"remainder":6000,"status":"ACCEPTED"}` |
+| `concrete open-sheet` | `{"sheet":"ev-104","status":"ACCEPTED","steps":[{"step":0,"kind":"pour","ticket":"t623","forecast":{"height":1750,"interface":4250,"shoe":5800}}]}`。无走法时 `{"status":"REJECTED","reason":"SHEET_NO_ROUTE"}`。 |
+| `concrete cancel-sheet` | `{"cancelled":[2],"sheet":"ev-104","status":"ACCEPTED"}` |
 | `concrete pour` | `{"embedment":850,"height":1050,"interface":4950,"status":"ACCEPTED"}` |
 | `concrete remove` | `{"embedment":1200,"shoe":5100,"status":"ACCEPTED"}` |
 | `concrete interruption` | `{"band":[4850,4950],"reason":"POUR_INTERRUPTED","status":"FACT_EXCEPTION"}` |
@@ -133,4 +145,4 @@ done
 
 ## 本次自检结果
 
-`python3 -B -m wallbook --help`、临时库的 `init`、`seed`、`trench excavate`、`show`、`audit` 和六个 `demo --case` 均退出 0。`python3 -B -m unittest` 执行 12 项测试，退出 0。测试输出并核验实际导入的仓内模块路径。
+`python3 -B -m wallbook --help`、临时库的 `init`、`seed`、`trench excavate`、`show`、`audit` 和六个 `demo --case` 均退出 0。`python3 -B -m unittest` 执行 16 项测试，退出 0，其中 `PourSheetTests` 覆盖四票排票与死后缀拒开、部分兑现后跨道扣料拒收与重开续办、回执幂等重送、顶节少拆/释放两条路线及他槽领用、未启用交班单槽道的原单笔流程。测试输出并核验实际导入的仓内模块路径。
