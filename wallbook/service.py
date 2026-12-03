@@ -173,24 +173,68 @@ class Event:
         stop, goal = integer(d['end'],1),integer(d['goal'],1)
         start = cage['position']
         require(start < stop <= goal <= t['depth'], 'LOWER_RANGE')
-        self.order_record('lower-order',[name,trench_name,goal],cage['rule'])
+        order_name = identity(d['order'])
         sections = {key:self.get('section',key) for key,_ in cage['sections']}
         mass,rows = assembly.dimensions(cage,sections)
+        minimum = self.rule(cage['rule'])['minimum_gap']
+        certificate = getattr(self,'reuse_geometry',None)
+        geometry_report = None
         try:
-            immersion.sweep(t,rows,start,stop,self.rule(cage['rule'])['minimum_gap'])
+            if certificate is not None:
+                order = self.get('lower-order',order_name,True)
+                if order is not None:
+                    require(order.get('target')==[name,trench_name,goal]
+                            and order.get('rule')==cage['rule'],
+                            'GEOMETRY_BASIS_SCOPE', field='order', basis=self.data.get('plan'))
+                require(certificate.get('case')==self.case
+                        and certificate.get('trench')==trench_name
+                        and certificate.get('cage')==name
+                        and certificate.get('order')==order_name
+                        and certificate.get('rule')==cage['rule']
+                        and certificate.get('order_target')==[name,trench_name,goal],
+                        'GEOMETRY_BASIS_SCOPE', field='identity', basis=self.data.get('plan'))
+                meter = immersion.PairMeter()
+                geometry_report = immersion.reuse_clearance(
+                    certificate,t,rows,start,stop,minimum,
+                    basis_id=self.data.get('plan'),meter=meter)
+            else:
+                meter = immersion.PairMeter()
+                caliber = immersion.caliber_of(d.get('geometry_reuse'))
+                if caliber:
+                    self.geometry_certificate = immersion.certify(
+                        t,rows,start,stop,minimum,caliber,case=self.case,
+                        trench_name=trench_name,cage_name=name,order_name=order_name,
+                        rule=cage['rule'],order_target=[name,trench_name,goal],meter=meter)
+                    geometry_report = dict(status='FULL',caliber=caliber,
+                                            pair_checks=meter.pairs,
+                                            pair_iterations=meter.iterations)
+                else:
+                    immersion.sweep(t,rows,start,stop,minimum,meter=meter)
         except Rejected as exc:
             exc.details['trench'] = trench_name
+            if certificate is not None:
+                exc.details.setdefault('basis',self.data.get('plan'))
+                exc.details['geometry_reuse'] = 'REFUSED'
             raise
-        load = mass-integral(immersion.steel_at(rows,start),number(t['surface']),t['depth'])
-        limit = number(d['limit'],0)
-        require(load <= limit, 'HOOK_LOAD', load=load, limit=limit)
-        require(stop != t['depth'] or t['finished'], 'BOTTOM_NOT_READY')
+        self.order_record('lower-order',[name,trench_name,goal],cage['rule'])
+        try:
+            load = mass-integral(immersion.steel_at(rows,start),number(t['surface']),t['depth'])
+            limit = number(d['limit'],0)
+            require(load <= limit, 'HOOK_LOAD', load=load, limit=limit)
+            require(stop != t['depth'] or t['finished'], 'BOTTOM_NOT_READY')
+        except Rejected as exc:
+            if geometry_report is not None:
+                exc.details['geometry'] = geometry_report
+            raise
         cage.update(trench=trench_name,position=stop)
         self.put('cage',name,cage)
         t['cage'] = name
         spill = self.settle(t)
         self.put('trench',trench_name,t)
-        return dict(start=start,position=stop,start_load=load,end_load=t['hook_load'],spill=spill)
+        result = dict(start=start,position=stop,start_load=load,end_load=t['hook_load'],spill=spill)
+        if geometry_report is not None:
+            result['geometry'] = geometry_report
+        return result
 
     def concrete(self, action):
         d,name = self.data,self.target
@@ -359,7 +403,14 @@ class Event:
             plan = self.get('plan',identity(self.data['plan']))
             planned = plan['input']
             require(plan['action']==self.action and all(self.data.get(k)==v for k,v in planned.items()),'PLAN_TARGET')
-            for kind,name,version in plan['dependencies']:
-                entity = self.get(kind,name,True)
-                require((entity and entity['_version'])==version,'PLAN_EXPIRED',kind=kind,name=name)
+            certificate = plan.get('geometry')
+            if certificate is not None and self.action == 'cage.lower':
+                # 显式选择了几何依据复用口径的预演：几何核定按证书增量办理，
+                # 不再因槽道等实体版本变化整体判 PLAN_EXPIRED；吊钩净载与
+                # 终点结算仍由 cage.lower 按当前账重新裁定。
+                self.reuse_geometry = certificate
+            else:
+                for kind,name,version in plan['dependencies']:
+                    entity = self.get(kind,name,True)
+                    require((entity and entity['_version'])==version,'PLAN_EXPIRED',kind=kind,name=name)
         return getattr(self,group)(action)

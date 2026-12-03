@@ -90,6 +90,9 @@ def execute(entities, action, data):
             if kind.endswith('-order'):
                 dependencies.append([kind,name,None])
         body = dict(action=proposed,input=dict(inputs,target=plan.target),dependencies=dependencies,forecast=verdict)
+        certificate = getattr(trial,'geometry_certificate',None)
+        if certificate is not None:
+            body['geometry'] = certificate
         plan.create('plan',plan.version,body)
         return body
     group, _, verb = action.partition('.')
