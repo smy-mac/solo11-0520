@@ -353,6 +353,151 @@ class Event:
         self.put('joint',name,result)
         return result
 
+    def placement_intervals(self, trench_name):
+        """Reconstruct each accepted placement's local half-open band [post,pre) from
+        the committed placement entities, in ledger entry order. Same-minute pours keep
+        their committed sequence via entity order. The first placement starts at the
+        trench bottom."""
+        rows = [item for _, item in self.find('placement', lambda v: v['trench'] == trench_name)]
+        intervals = []
+        previous = None
+        depth = self.get('trench', trench_name)['depth']
+        for item in rows:
+            post = number(item['interface'])
+            pre = depth if previous is None else number(previous['interface'])
+            intervals.append((item['_version'], post, pre))
+            previous = item
+        return intervals
+
+    def uncovered_local(self, trench, intervals):
+        """Effective local coverage of half-open intervals after subtracting every
+        uncovered interruption band. Mirrors handover.coverage semantics."""
+        covered = [[number(a), number(b)] for a, b in intervals]
+        for _, item in self.breaks(trench['name']):
+            if not item.get('covered'):
+                covered = handover.subtract(covered, [number(p) for p in item['band']])
+        return covered
+
+    def valid_witness(self, witness_id):
+        witness = self.get('curing-witness', witness_id)
+        revoked = self.find('witness-revocation', lambda v: v['witness'] == witness_id)
+        return witness, not any(True for _ in revoked)
+
+    def permit_side(self, trench_name, band):
+        """Evaluate one side's local application band. Returns atomic segments keyed to
+        the concrete placement actually covering each depth, or coverage failures."""
+        trench = self.get('trench', trench_name)
+        offset = number(trench['datum_depth'])
+        local = [number(band[0]) - offset, number(band[1]) - offset]
+        require(local[0] < local[1], 'PERMIT_BAND')
+        intervals = self.placement_intervals(trench_name)
+        covered = self.uncovered_local(trench, [(post, pre) for _, post, pre in intervals])
+        gaps = [local]
+        for interval in covered:
+            gaps = handover.subtract(gaps, interval)
+        failures = [dict(interval=[a, b], reason='COVERAGE_MISSING') for a, b in gaps]
+        duration = number(self.data['duration'])
+        pieces = []
+        for placement_id, post, pre in intervals:
+            lo, hi = max(post, local[0]), min(pre, local[1])
+            if lo >= hi:
+                continue
+            # Keep only the effectively covered fraction of this placement segment;
+            # uncovered interruption depth is reported separately as COVERAGE_MISSING
+            # and must not also accrue a curing shortfall.
+            missing_here = [[lo, hi]]
+            for interval in covered:
+                missing_here = handover.subtract(missing_here, interval)
+            curing_parts = [[lo, hi]]
+            for gap in missing_here:
+                curing_parts = handover.subtract(curing_parts, gap)
+            for clo, chi in curing_parts:
+                witnesses = []
+                for witness_id, item in self.find(
+                        'curing-witness', lambda v: v['trench'] == trench_name
+                        and v['placement'] == placement_id):
+                    witness, live = self.valid_witness(witness_id)
+                    if live and number(witness['band'][0]) <= clo and chi <= number(witness['band'][1]):
+                        witnesses.append((witness_id, witness))
+                windows = handover.union_windows((w['window'] for _, w in witnesses))
+                run = max((b - a for a, b in windows), default=0)
+                if run < duration:
+                    failures.append(dict(interval=[clo, chi], reason='CURING_SHORTFALL',
+                                         placement=placement_id, continuous=run, required=duration))
+                pieces.append(dict(placement=placement_id, local=[clo, chi],
+                                   common=[clo + offset, chi + offset],
+                                   witnesses=sorted(wid for wid, _ in witnesses), windows=windows,
+                                   ok=run >= duration))
+        return pieces, failures, offset
+
+    def permit(self, action):
+        d, name = self.data, self.target
+        if action == 'witness':
+            trench = self.get('trench', identity(d['trench']))
+            placement = self.get('placement', identity(d['placement']))
+            require(placement['trench'] == trench['name'], 'WITNESS_PLACEMENT')
+            start, end = number(d['window'][0]), number(d['window'][1])
+            require(start < end, 'WITNESS_WINDOW')
+            band_a, band_b = number(d['band'][0]), number(d['band'][1])
+            require(band_a < band_b, 'PERMIT_BAND')
+            post, pre = number(placement['interface']), self.placement_prior_interface(placement)
+            require(post <= band_a and band_b <= pre, 'WITNESS_BAND', interval=[post, pre])
+            require(start >= placement['_order'][0] and end <= self.minute, 'WITNESS_WINDOW')
+            item = dict(trench=trench['name'], placement=placement['_version'], band=[band_a, band_b],
+                        window=[start, end])
+            self.create('curing-witness', self.version, item)
+            return dict(status='ACCEPTED', **item)
+        if action == 'revoke':
+            witness = self.get('curing-witness', name)
+            duplicate = self.find('witness-revocation', lambda v: v['witness'] == name)
+            require(not any(True for _ in duplicate), 'WITNESS_REVOKED')
+            item = dict(witness=name, trench=witness['trench'], placement=witness['placement'])
+            self.create('witness-revocation', self.version, item)
+            return dict(status='ACCEPTED', **item)
+        if action == 'issue':
+            joint = self.get('joint-definition', name)
+            permit_name = identity(d['permit'])
+            band = [number(d['band'][0]), number(d['band'][1])]
+            require(band[0] < band[1], 'PERMIT_BAND')
+            require(number(joint['start']) <= band[0] and band[1] <= number(joint['end']), 'PERMIT_BAND')
+            duration = number(d['duration'], 1)
+            sides = {}
+            failures = []
+            for side, trench_name in (('left', joint['left']), ('right', joint['right'])):
+                pieces, side_failures, offset = self.permit_side(trench_name, band)
+                sides[side] = dict(trench=trench_name, datum_depth=offset, segments=pieces)
+                failures.extend(dict(side=side, **row) for row in side_failures)
+            require(not failures, 'PERMIT_NOT_QUALIFIED', band=band, duration=duration,
+                    sides=sides, failures=failures)
+            item = dict(joint=name, band=band, duration=duration, sides=sides, used=None)
+            self.create('excavation-permit', permit_name, item)
+            return dict(status='ACCEPTED', permit=permit_name, joint=name, band=band,
+                        duration=duration, sides=sides)
+        permit = self.get('excavation-permit', name)
+        require(permit.get('used') is None, 'PERMIT_USED', start=permit.get('used'))
+        for side, detail in permit['sides'].items():
+            for segment in detail['segments']:
+                for witness_id in segment['witnesses']:
+                    _, live = self.valid_witness(witness_id)
+                    require(live, 'PERMIT_EVIDENCE_REVOKED', side=side, witness=witness_id)
+        evidence = {side: [dict(placement=seg['placement'], local=seg['local'], witnesses=seg['witnesses'])
+                           for seg in detail['segments']]
+                    for side, detail in permit['sides'].items()}
+        item = dict(permit=name, joint=permit['joint'], band=permit['band'], evidence=evidence)
+        self.create('side-excavation-start', self.version, item)
+        permit['used'] = self.version
+        self.put('excavation-permit', name, permit)
+        return dict(status='ACCEPTED', start=self.version, permit=name, joint=permit['joint'],
+                    band=permit['band'], evidence=evidence)
+
+    def placement_prior_interface(self, placement):
+        """Local pre-pour interface of a placement: the previous placement's post-pour
+        interface, or the trench bottom for the first placement."""
+        for placement_id, _, pre in self.placement_intervals(placement['trench']):
+            if placement_id == placement['_version']:
+                return pre
+        raise Rejected('WITNESS_PLACEMENT')
+
     def run(self):
         group,action = self.action.split('.')
         if 'plan' in self.data:

@@ -25,6 +25,18 @@ def coverage(trench, breaks):
     return [[a+offset,b+offset] for a,b in intervals]
 
 
+def union_windows(windows):
+    """Merge half-open minute intervals. Touching ends ([a,b)+[b,c)) stay continuous,
+    overlapping minutes are counted once."""
+    merged = []
+    for a, b in sorted(([number(x), number(y)] for x, y in windows), key=lambda row: (row[0], row[1])):
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    return merged
+
+
 def compare(left, right, required):
     common = sorted([max(a,x),min(b,y)] for a,b in left for x,y in right if max(a,x)<min(b,y))
     gaps = [required]

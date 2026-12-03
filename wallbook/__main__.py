@@ -35,7 +35,7 @@ def parser():
             query.add_argument('--at',type=int)
             query.add_argument('--target')
     commands.add_parser('demo').add_argument('--case',required=True,choices=(
-        'trench','cage','concrete','narrow-to-wall','collapse-to-strip','interrupted-neighbor'))
+        'trench','cage','concrete','narrow-to-wall','collapse-to-strip','interrupted-neighbor','sidecut'))
     return root
 
 

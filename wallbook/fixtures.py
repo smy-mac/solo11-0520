@@ -80,6 +80,26 @@ class Shift:
         piece = self.get('pipe',name)['pieces'][-1][0]
         return self.submit('concrete.remove',name,expected,piece=piece,order=name+'-pour',**extra)
 
+    def placement(self,name,index=0):
+        placements = [row for row in self.book.show(self.case).get('placement',{}).values()
+                      if row['trench']==name]
+        return placements[index]
+
+    def witness(self,wid,trench,placement,band,window,expected='ACCEPTED',**extra):
+        target = f'{trench}-witness'
+        return self.submit('permit.witness',target,expected,trench=trench,placement=placement,
+                           band=band,window=window,**extra)
+
+    def revoke(self,wid,expected='ACCEPTED',**extra):
+        return self.submit('permit.revoke',wid,expected,witness=wid,**extra)
+
+    def issue(self,permit,joint,band,duration=60,expected='ACCEPTED',**extra):
+        return self.submit('permit.issue',joint,expected,permit=permit,band=band,
+                           duration=duration,**extra)
+
+    def start(self,sid,permit,expected='ACCEPTED',**extra):
+        return self.submit('permit.start',permit,expected,**extra)
+
     def complete(self,name,height=6000):
         while len(self.get('pipe',name)['pieces'])>1:
             p=self.get('pipe',name)
@@ -246,9 +266,65 @@ def interrupted(book,case,fail):
     return s
 
 
+def sidecut(book, case):
+    """Cross-layer side-excavation permit: split evidence at the 4950 interface, a
+    one-minute gap blocks issue, a later revocation blocks the actual work start."""
+    s = Shift(book, case)
+    s.ready('A', wall='first')
+    s.ready('N', wall='neighbor', datum_depth=-600)
+    s.submit('concrete.define-joint', 'A-N', left='A', right='N', start=0, end=6000,
+             datum='training-zero')
+    s.submit('concrete.receive', 'mix', amount=12000)
+    pa1 = s.pour('A', '934.5')
+    pa2 = s.pour('A', '623')
+    pn1 = s.pour('N', '934.5')
+    assert (pa1['interface'], pa2['interface'], pn1['interface']) == (4950, 4250, 4950)
+    ma1 = s.placement('A', 0)
+    ma2 = s.placement('A', 1)
+    mn1 = s.placement('N', 0)
+    band = [4900, 5000]
+    # A side splits at 4950: [4900,4950) belongs to the second pour, [4950,5000) to the first.
+    s.minute = max(s.minute, mn1['_order'][0] + 60)
+    s.witness('wa1', 'A', pa1['physical_id'], [4950, 5000],
+              [ma1['_order'][0], ma1['_order'][0] + 60], wait=0)
+    s.witness('wn1', 'N', pn1['physical_id'], [4950, 6000],
+              [mn1['_order'][0], mn1['_order'][0] + 60], wait=0)
+    # The second-pour segment needs a continuous 60-minute run. File the windows in
+    # chronological pieces: [t0,t0+30), then a one-minute break, [t0+31,t0+61), and
+    # finally the bridging minute [t0+30,t0+31) that joins them.
+    t0 = ma2['_order'][0]
+    s.minute = max(s.minute, t0 + 61)
+    s.witness('wa2-short', 'A', pa2['physical_id'], [4900, 4950], [t0, t0 + 30], wait=0)
+    blocked = s.issue('P1', 'A-N', band, expected='REJECTED')
+    assert blocked['reason'] == 'PERMIT_NOT_QUALIFIED'
+    assert blocked['failures'] == [
+        dict(side='left', interval=[4900, 4950], reason='CURING_SHORTFALL',
+             placement=pa2['physical_id'], continuous=30, required=60)]
+    s.witness('wa2-late', 'A', pa2['physical_id'], [4900, 4950],
+              [t0 + 31, t0 + 61], wait=1)
+    gap = s.issue('P1', 'A-N', band, expected='REJECTED')
+    assert gap['failures'][0]['continuous'] == 30
+    s.witness('wa2-bridge', 'A', pa2['physical_id'], [4900, 4950],
+              [t0 + 30, t0 + 31], wait=1)
+    issued = s.issue('P1', 'A-N', band)
+    assert issued['status'] == 'ACCEPTED'
+    segment = next(seg for seg in issued['sides']['left']['segments']
+                   if seg['placement'] == pa2['physical_id'])
+    assert segment['windows'] == [[t0, t0 + 61]]
+    start = s.start('start-1', 'P1')
+    # A fresh start against the consumed permit is rejected.
+    s.start('start-2', 'P1', expected='REJECTED')
+    return s, dict(issued=issued, start=start)
+
+
 def demo(book, name):
-    cases = {'narrow-to-wall':narrow,'collapse-to-strip':collapse_case,'interrupted-neighbor':interrupted}
-    if name in ('trench','cage','concrete'):
+    cases = {'narrow-to-wall': narrow, 'collapse-to-strip': collapse_case,
+             'interrupted-neighbor': interrupted}
+    if name == 'sidecut':
+        shift, _ = sidecut(book, name)
+        return dict(status='ACCEPTED', runs=[dict(case=shift.case, receipts=shift.log,
+                    state=book.show(name))])
+    if name in ('trench', 'cage', 'concrete'):
         runs=[independent(book,name)]
     else:
         runs=[cases[name](book,name+suffix,failure) for suffix,failure in [('-normal',False),('-recovery',True)]]

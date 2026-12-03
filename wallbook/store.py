@@ -12,9 +12,10 @@ ACTIONS = {
     'cage': 'section join lower'.split(),
     'concrete': ('set-pipe receive pour remove interruption treat close '
                  'define-joint joint wall-close').split(),
+    'permit': 'witness revoke issue start'.split(),
 }
 NUMERIC = set('minute sequence depth layer_size length datum_depth layer start end left right '
-              'inner_left inner_right amount mass overlap goal limit top'.split())
+              'inner_left inner_right amount mass overlap goal limit top duration'.split())
 
 
 def dump(value):
@@ -46,6 +47,10 @@ def normalize(data, action):
         result['profile'] = [[encode(number(v)) for v in row] for row in result['profile']]
     if 'pieces' in result and action=='concrete.set-pipe':
         result['pieces'] = [dict(row,length=encode(number(row['length']))) for row in result['pieces']]
+    if 'band' in result:
+        result['band'] = [encode(number(v)) for v in result['band']]
+    if 'window' in result and action=='permit.witness':
+        result['window'] = [encode(number(v)) for v in result['window']]
     return result
 
 
@@ -273,6 +278,11 @@ class Book:
                 current = entities.get((case,'interruption',item.get('active_break')))
                 item['timeout'] = placement.overdue(item,at)
                 item['blocked'] = item['timeout'] and not (current and not current.get('resumed') and placement.window_active(current,at))
+            if kind=='excavation-permit':
+                revoked = {row['witness'] for (c,k,_),row in entities.items()
+                           if c==case and k=='witness-revocation'}
+                item['evidence_intact'] = all(wid not in revoked for detail in item['sides'].values()
+                                              for seg in detail['segments'] for wid in seg['witnesses'])
             view.setdefault(kind,{})[name] = item
         return view
 

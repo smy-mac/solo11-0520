@@ -21,7 +21,7 @@ python3 -B -m unittest
 下列演示省略 `--db` 时各自创建并清理临时库。每条联动演示返回两个独立案的原始回执及实体状态。
 
 ```sh
-for name in trench cage concrete narrow-to-wall collapse-to-strip interrupted-neighbor; do
+for name in trench cage concrete narrow-to-wall collapse-to-strip interrupted-neighbor sidecut; do
     python3 -B -m wallbook demo --case "$name"
 done
 ```
@@ -63,6 +63,10 @@ done
 | `concrete define-joint` | 接头名 | `{"left":"A","right":"N","start":0,"end":600,"datum":"training-zero"}` |
 | `concrete joint` | 接头名 | `{}` |
 | `concrete wall-close` | 墙段名 | `{}` |
+| `permit witness` | 槽道见证 | `{"trench":"A","placement":"case:44","band":[4900,4950],"window":[100,160]}`。具名养护见证，带与窗口均为半开区间。 |
+| `permit revoke` | 被撤销见证 | `{"witness":"case:48"}`。把误报见证作为新事实撤销，可按截止时间核对历史。 |
+| `permit issue` | 接头名 | `{"permit":"P1","band":[4900,5000],"duration":60}`。仅放行指定接头、指定共同深度带。 |
+| `permit start` | 许可名 | `{}`。旁挖开工报送，开工时复核签发证据未被撤销。 |
 | `plan` | 拟执行目标 | `{"action":"cage.lower","input":{"trench":"A","order":"A-lower","goal":6000,"end":3000,"limit":1600}}`。同样支持 `concrete.pour` 与 `concrete.remove`。 |
 
 下列是独立演示中的实际结果字段摘录。其他字段保留身份、目标及依赖版本，`audit` 还提供相应原始对象。
@@ -131,6 +135,16 @@ done
 
 完整 6000 mm 标准毛容量 5460 L，搭接段 `[2800,3200)` 的钢占位为两份。全槽扣钢后标准净容量 **5332 L**，清落料的扩腔道为 **5423 L**。首灌鞋距底 240 和 241 的对照分别以 970.1 L 和 970.99 L 固定相同试算埋深 850，仅第一个满足鞋距底限值。
 
+## 旁挖开工许可
+
+旁挖班不能按整道槽的首灌时间统算养护龄期：同一副接头两侧、同一侧的不同深度小段可能对应不同笔实灌。许可把申请带落到每笔混凝土各自的半开深度带上核养护。
+
+- **实灌区间反推**：每笔成功实灌占据本地 `[灌后界面, 灌前界面)` 半开区间，首笔灌前界面取槽底。区间由已提交的 `placement` 实体按入账顺序重算，同分钟多笔灌注按实际入账序号接续，旧账无需补录。
+- **共同坐标**：申请带是接头共同深度坐标，各侧用槽道的 `datum_depth` 换成本地坐标后再核对；`handover.coverage` 中尚未覆盖的中断带同样扣减，申请带任一段缺少任一侧有效覆盖即拒签（`COVERAGE_MISSING`）。
+- **养护见证**：`permit witness` 具名报送槽道、实灌号、本地半开深度带和现场确认的起止分钟。见证带必须整体落在该笔实灌区间内，窗口起点不早于实灌分钟，终点不晚于报送分钟。同一小段的多份见证按半开区间合并，首尾相接算连续，重叠只计一次，断开不累加；连续分钟数不足报 `CURING_SHORTFALL`。
+- **签发与开工**：`permit issue` 要求两侧申请带的每个小段都达到申请给定的连续分钟数，回执列出每段实际使用的实灌和见证。许可绑定签发时的证据组合；`permit start` 在开工这一刻重新校验这些见证均未被撤销，任一被撤销即拦下（`PERMIT_EVIDENCE_REVOKED`），许可用过即止（`PERMIT_USED`）。
+- **撤销与历史**：`permit revoke` 把误报见证作为新事实入账。撤销前已办结的开工仍能按当时证据经 `audit --through` 核对；撤销后既不能持原许可报开工，也不能为同一申请带重新签发，除非补齐合格见证。未使用旁挖许可的账簿仍按原方式记灌注、签接头，不受影响。
+
 ## 本次自检结果
 
-`python3 -B -m wallbook --help`、临时库的 `init`、`seed`、`trench excavate`、`show`、`audit` 和六个 `demo --case` 均退出 0。`python3 -B -m unittest` 执行 12 项测试，退出 0。测试输出并核验实际导入的仓内模块路径。
+`python3 -B -m wallbook --help`、临时库的 `init`、`seed`、`trench excavate`、`show`、`audit` 和七个 `demo --case` 均退出 0。`python3 -B -m unittest` 执行 18 项测试，退出 0。测试输出并核验实际导入的仓内模块路径。
